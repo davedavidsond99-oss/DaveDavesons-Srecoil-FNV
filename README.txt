@@ -26,4 +26,4 @@ Licence
   The source code in this folder, and the srecoil.dll and Srecoil.esp built from it, are under the
   GNU General Public License, version 3 (GPL-3.0). You may use, change and share them. If you share
   a changed version, it has to be under the same licence, with its source code available.
-  LICENSE.txt has the full terms.
+  LICENSE has the full terms.
