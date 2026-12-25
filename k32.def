@@ -1,0 +1,8 @@
+LIBRARY kernel32.dll
+EXPORTS
+VirtualProtect@16
+QueryPerformanceCounter@4
+QueryPerformanceFrequency@4
+IsBadReadPtr@8
+GetFileAttributesA@4
+MoveFileExA@12
