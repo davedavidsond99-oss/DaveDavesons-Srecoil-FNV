@@ -8,7 +8,7 @@ What's here
   make_esp.py   makes Srecoil.esp: the perks, and the values the scripts and the DLL share
   k32.def       the Windows functions the DLL uses. The build turns it into a small library file, k32.lib
   build.sh      builds both files
-  LICENSE.txt   the GNU General Public License, version 3
+  LICENSE  the GNU General Public License, version 3
 
 The game scripts, MCM menu and settings aren't here, because they are plain text in the main file:
   NVSE/plugins/scripts, NVSE/user_defined_functions/Srecoil, MCM, menus and config
