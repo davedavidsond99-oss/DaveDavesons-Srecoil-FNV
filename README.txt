@@ -1,17 +1,18 @@
-Davesons Srecoil 1.0.0 - source code
+Davesons Srecoil 1.1.1 - source code
 ====================================
 
 You don't need this to play. Download the main file instead.
 
 What's here
   srecoil.cpp   the code for srecoil.dll, which moves the gun and steers the bullets
-  make_esp.py   makes Srecoil.esp: the perks, and the values the scripts and the DLL share
+  make_esp.py   makes Srecoil.esp: the perks, the laser module and its note, and the values the scripts and the DLL share
   k32.def       the Windows functions the DLL uses. The build turns it into a small library file, k32.lib
   build.sh      builds both files
   LICENSE  the GNU General Public License, version 3
 
 The game scripts, MCM menu and settings aren't here, because they are plain text in the main file:
   NVSE/plugins/scripts, NVSE/user_defined_functions/Srecoil, MCM, menus and config
+The models and textures are in the main file too, under meshes/Srecoil and textures/Srecoil
 
 How to build
   1. Install LLVM (clang, lld and llvm-dlltool) and Python 3. Built with LLVM 18.

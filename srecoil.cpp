@@ -72,6 +72,15 @@ enum {
 	vGunShiftRight, vGunShiftUp, // the player's own corrections for the gun in hand: how far it sits to the right and up when aimed, in game units
 	vBoxRight, vBoxUp, // and degrees to move the aiming box and the bullets
 	vListRaise, vListRight, // the part of vGunRaise and vGunRight that comes from the list of guns with crooked sights. The rest is the player's own
+	vLaser, vLaserRange, vLaserBeam, vLaserSize, // the laser: 0 off, 1 the module on the hand, 2 a laser sight on the gun. How far it reaches in game units, how thick the beam is and how big the dot, both 1 for normal
+	oLaserFar, oLaserState, // how far away the dot is, 0 when it hits nothing. State: 2 dot shown, 1 only the beam, 0 off, -1 its model isn't there, -2 the ray couldn't be cast
+	oLaserOff, // how far the sight point is from the eye while aiming
+	vLaserWorn, // the module is on the hand, whether its laser is on or not
+	vLaserDotSee, vLaserBeamSee, // how solid the dot and the beam are, 0 to 1
+	oLaserFrom, // where the beam of a gun starts: 4 at the top of the gun, 3 at the beam its model comes with, 2 at its laser sight, 1 under the muzzle, 0 unknown
+	vLaserGun, // the gun in hand has a laser sight, whether it is on or not. 2: it sits on top of the gun. 3: only because the player gave it one
+	vLampRight, vLampUp, vLampFwd, // the player's own correction for where the beam of this gun starts, in game units along the gun
+	oModule, // where the Pip-Boy module hangs: 1 on the first-person hand, 2 on the third-person one, 3 both
 	kNumValues
 };
 // The values live in globals of Srecoil.esp, which the scripts read and write with JIP LN's GetGlobalVariable and SetGlobalVariable, so this
@@ -84,7 +93,7 @@ static struct Values { float *at[kNumValues]; float &operator[](int i) { return 
 static float *s_out[kNumValues]; // the globals that only receive a copy
 static bool Result(int i) // worked out here, for the scripts to read
 {
-	return (i >= oYaw && i <= oHolding) || i == oMarkX || i == oMarkY || (i >= oBeams && i <= oBeamTurned) || i == oFlip || (i >= oFront && i <= oFrontFar) || i == oScoped || (i >= oPointsKept && i < vTune);
+	return (i >= oYaw && i <= oHolding) || i == oMarkX || i == oMarkY || (i >= oBeams && i <= oBeamTurned) || i == oFlip || (i >= oFront && i <= oFrontFar) || i == oScoped || (i >= oPointsKept && i < vTune) || i == oLaserFar || i == oLaserState || i == oLaserOff || i == oLaserFrom || i == oModule;
 }
 static void Publish() { for (int i = 0; i < kNumValues; i++) if (s_out[i]) *s_out[i] = s_own[i]; }
 
@@ -921,6 +930,282 @@ static void HoldBeams(float dt)
 	}
 }
 
+// ---- the laser
+// The dot sits on the line the next bullet will take, so it always lands where the shot goes. A ray along that line from the eye tells how far
+// away that is. The dot and the beam are part of the first-person model, which the game draws over the world and through a narrower lens
+struct __declspec(align(16)) Ray { float from[4], to[4]; UInt32 a; UInt32 filter; UInt32 b[6]; float far; UInt32 c[27]; };
+static_assert(sizeof(Ray) == 0xB0 && __builtin_offsetof(Ray, filter) == 0x24 && __builtin_offsetof(Ray, far) == 0x40 && __builtin_offsetof(Ray, c) == 0x44, "the game's own layout");
+static Ray s_ray;
+static float s_laserShow = 0;
+static V3 s_sightOff = { 0, 0, 0 };
+static float Reach(UInt8 *player, V3 from, V3 dir, float range) // how far to whatever is in the way, or -1
+{
+	void *world = *(void **)0x11DEA10;
+	// the player's own collision group, so that the ray doesn't stop at the player
+	UInt8 *process = *(UInt8 **)(player + 0x68), *mover = process && *(UInt32 *)(process + 0x28) == 0 ? *(UInt8 **)(process + 0x138) : nullptr;
+	UInt8 *proxy = mover ? *(UInt8 **)(mover + 0x594) : nullptr, *body = proxy ? *(UInt8 **)(proxy + 8) : nullptr;
+	if (!world || !body) return -1;
+	const float unit = 0.142875f;
+	for (UInt32 i = 0; i < sizeof(Ray) / 4; i++) ((volatile UInt32 *)&s_ray)[i] = 0;
+	V3 to = Add(from, Mul(dir, range));
+	s_ray.from[0] = from.x * unit; s_ray.from[1] = from.y * unit; s_ray.from[2] = from.z * unit;
+	s_ray.to[0] = to.x * unit; s_ray.to[1] = to.y * unit; s_ray.to[2] = to.z * unit;
+	s_ray.filter = (*(UInt32 *)(body + 0x2C) & 0xFFFF0000) | 6; // what a bullet would hit
+	s_ray.far = 1; s_ray.c[0] = s_ray.c[3] = 0xFFFFFFFF;
+	((void *(__thiscall *)(void *, Ray *, UInt32))0x458440)(world, &s_ray, 1);
+	return s_ray.far >= 0 && s_ray.far <= 1 ? s_ray.far * range : -1;
+}
+static void Hide(UInt8 *node, bool hide) { if (node) { if (hide) *(UInt32 *)(node + 0x30) |= 1; else *(UInt32 *)(node + 0x30) &= ~1u; } }
+static void Solid(UInt8 *shape, float k) // how see-through it is
+{
+	UInt8 *material = shape ? *(UInt8 **)(shape + 0xA4) : nullptr;
+	if (material) *(float *)(material + 0x3C) = Clamp(k, 0, 1);
+}
+static bool Contains(const char *text, const char *part) // part in small letters
+{
+	if (!text) return false;
+	for (; *text; text++) {
+		int i = 0;
+		for (; part[i]; i++) { char c = text[i]; if (c >= 'A' && c <= 'Z') c += 32; if (c != part[i]) break; }
+		if (!part[i]) return true;
+	}
+	return false;
+}
+static UInt8 *FindPart(UInt8 *node, const char *part, bool shape, int depth) // a visible piece of the gun with this in its name
+{
+	if (!node || depth > 40 || (*(UInt32 *)(node + 0x30) & 1)) return nullptr;
+	bool parent = (*(UInt32 **)node)[3] == kAddr_IsNode;
+	if (parent != shape && Contains(*(const char **)(node + 8), part)) {
+		const float *bound = *(const float **)(node + 0x20);
+		if (!shape || (bound && bound[3] > 0.05f && bound[3] < 8)) return node;
+	}
+	if (!parent) return nullptr;
+	UInt8 **kids = *(UInt8 ***)(node + 0xA0);
+	UInt32 count = *(UInt16 *)(node + 0xA6);
+	if (kids) for (UInt32 i = 0; i < count; i++) if (UInt8 *hit = FindPart(kids[i], part, shape, depth + 1)) return hit;
+	return nullptr;
+}
+// Some laser sights come with a short beam as part of the model, always on and always straight ahead. It is hidden, and shows where the lamp is.
+// It can be told by its look: see-through, and long and thin
+static UInt8 *s_streak = nullptr;
+static V3 s_streakFrom = { 0, 0, 0 }; // the end nearer to the grip, in its own space
+static UInt8 *FindStreak(UInt8 *node, V3 grip, int depth)
+{
+	if (!node || depth > 40 || (*(UInt32 *)(node + 0x30) & 1)) return nullptr;
+	if ((*(UInt32 **)node)[3] == kAddr_IsNode) {
+		UInt8 **kids = *(UInt8 ***)(node + 0xA0);
+		UInt32 count = *(UInt16 *)(node + 0xA6);
+		if (kids) for (UInt32 i = 0; i < count; i++) if (UInt8 *hit = FindStreak(kids[i], grip, depth + 1)) return hit;
+		return nullptr;
+	}
+	UInt32 kind = *(UInt32 *)node;
+	if ((kind != 0x109CD44 && kind != 0x109D454 && kind != 0x109E834) || *(void **)(node + 0xBC)) return nullptr;
+	UInt8 *alpha = *(UInt8 **)(node + 0x9C), *data = *(UInt8 **)(node + 0xB8);
+	if (!alpha || !(*(UInt16 *)(alpha + 0x18) & 1) || !data || IsBadReadPtr(data, 0x40)) return nullptr;
+	UInt32 count = *(UInt16 *)(data + 8);
+	const V3 *v = *(const V3 **)(data + 0x20);
+	if (!v || count < 3 || IsBadReadPtr(v, count * 12)) return nullptr;
+	float low[3] = { 1e9f, 1e9f, 1e9f }, high[3] = { -1e9f, -1e9f, -1e9f };
+	for (UInt32 i = 0; i < count; i++) for (int a = 0; a < 3; a++) { float x = ((const float *)&v[i])[a]; if (x < low[a]) low[a] = x; if (x > high[a]) high[a] = x; }
+	int along = 0; for (int a = 1; a < 3; a++) if (high[a] - low[a] > high[along] - low[along]) along = a;
+	float length = high[along] - low[along];
+	for (int a = 0; a < 3; a++) if (a != along && high[a] - low[a] > length * 0.2f) return nullptr;
+	const Place at = Near(node);
+	if (length * at.s < 6) return nullptr;
+	float one[3], two[3];
+	for (int a = 0; a < 3; a++) one[a] = two[a] = (low[a] + high[a]) / 2;
+	one[along] = low[along]; two[along] = high[along];
+	V3 a = { one[0], one[1], one[2] }, b = { two[0], two[1], two[2] }, x = Sub(Apply(at, a), grip), y = Sub(Apply(at, b), grip);
+	s_streakFrom = Dot(x, x) < Dot(y, y) ? a : b;
+	return node;
+}
+static void HideStreak(UInt8 *gun) // the model changes when something is fitted, so it is looked for again when it is gone
+{
+	static UInt32 wait = 0;
+	if (s_streak && (!gun || !Within(gun, s_streak, 0))) s_streak = nullptr;
+	// a gun that was only given a laser may have other parts that are long and see-through, like the tubes of an energy weapon: leave those alone
+	if (g[vLaserGun] == 0 || g[vLaserGun] > 2.5f) { if (s_streak) { Hide(s_streak, false); s_streak = nullptr; } return; }
+	if (!s_streak && gun && ++wait % 10 == 0) s_streak = FindStreak(gun, Near(gun).t, 0);
+	if (s_streak) Hide(s_streak, true);
+}
+// A laser that sits on top of the gun, like the tube on a scope: the front end of whatever is highest
+struct Crest { V3 fwd, up, side; float top, far, low, left, right; int pass; };
+static void FindCrest(UInt8 *node, Crest &c, int depth)
+{
+	if (!node || depth > 40 || (*(UInt32 *)(node + 0x30) & 1)) return;
+	if ((*(UInt32 **)node)[3] == kAddr_IsNode) {
+		UInt8 **kids = *(UInt8 ***)(node + 0xA0);
+		UInt32 count = *(UInt16 *)(node + 0xA6);
+		if (kids) for (UInt32 i = 0; i < count; i++) FindCrest(kids[i], c, depth + 1);
+		return;
+	}
+	UInt32 kind = *(UInt32 *)node;
+	if ((kind != 0x109CD44 && kind != 0x109D454 && kind != 0x109E834) || *(void **)(node + 0xBC)) return;
+	UInt8 *data = *(UInt8 **)(node + 0xB8);
+	if (!data || IsBadReadPtr(data, 0x40)) return;
+	UInt32 count = *(UInt16 *)(data + 8);
+	const V3 *v = *(const V3 **)(data + 0x20);
+	if (!v || !count || IsBadReadPtr(v, count * 12)) return;
+	const Place at = Near(node);
+	for (UInt32 i = 0; i < count; i++) {
+		V3 p = Apply(at, v[i]); float high = Dot(p, c.up), ahead = Dot(p, c.fwd), across = Dot(p, c.side);
+		if (c.pass == 0) { if (high > c.top) c.top = high; }
+		else if (high < c.top - 0.35f) continue;
+		else if (c.pass == 1) { if (ahead > c.far) c.far = ahead; }
+		else if (ahead > c.far - 0.4f) { if (across < c.left) c.left = across; if (across > c.right) c.right = across; if (high < c.low) c.low = high; }
+	}
+}
+// Which way the gun in hand is modelled. Every gun runs along the axes of its own root. Held at the hip it can lean, so its own up is used, not the
+// player's. Worked out once for each model, so that a leaning gun can't make it change its mind
+struct Axes { V3 fwd, up, side; };
+static UInt8 *s_axesOf = nullptr;
+static int s_ahead = 1, s_high = 2;
+static float s_aheadSign = 1, s_highSign = 1;
+static UInt8 *GunAxes(UInt8 *gun, V3 dir, V3 up, Axes &a)
+{
+	UInt8 **kids = *(UInt8 ***)(gun + 0xA0), *model = nullptr;
+	UInt32 count = (*(UInt32 **)gun)[3] == kAddr_IsNode ? *(UInt16 *)(gun + 0xA6) : 0;
+	for (UInt32 i = 0; kids && i < count && !model; i++) if (kids[i] && (*(UInt32 **)kids[i])[3] == kAddr_IsNode) model = kids[i];
+	if (!model) return nullptr;
+	M3 m = Near(model).r;
+	if (model != s_axesOf) {
+		float best = 0;
+		for (int i = 0; i < 3; i++) { float d = Dot({ m.m[i], m.m[3 + i], m.m[6 + i] }, dir); if (Abs(d) > best) { best = Abs(d); s_ahead = i; s_aheadSign = d > 0 ? 1.0f : -1.0f; } }
+		best = 0;
+		for (int i = 0; i < 3; i++) if (i != s_ahead) { float d = Dot({ m.m[i], m.m[3 + i], m.m[6 + i] }, up); if (Abs(d) > best) { best = Abs(d); s_high = i; s_highSign = d > 0 ? 1.0f : -1.0f; } }
+		s_axesOf = model;
+	}
+	a.fwd = Mul(V3{ m.m[s_ahead], m.m[3 + s_ahead], m.m[6 + s_ahead] }, s_aheadSign);
+	a.up = Mul(V3{ m.m[s_high], m.m[3 + s_high], m.m[6 + s_high] }, s_highSign);
+	a.side = { a.fwd.y*a.up.z - a.fwd.z*a.up.y, a.fwd.z*a.up.x - a.fwd.x*a.up.z, a.fwd.x*a.up.y - a.fwd.y*a.up.x }; // to the right
+	return model;
+}
+static UInt8 *s_crestOf = nullptr; // the model it was worked out for
+static V3 s_crest = { 0, 0, 0 }; // in the space of the gun
+static bool TopLamp(UInt8 *gun, V3 dir, V3 up, V3 &at)
+{
+	Axes a; UInt8 *model = GunAxes(gun, dir, up, a);
+	if (!model) return false;
+	if (model != s_crestOf) {
+		Crest c = {}; c.fwd = a.fwd; c.up = a.up; c.side = a.side;
+		c.top = c.far = -1e9f; c.low = c.left = 1e9f; c.right = -1e9f;
+		for (c.pass = 0; c.pass < 3; c.pass++) FindCrest(model, c, 0);
+		if (c.right < c.left) return false;
+		V3 p = Add(Add(Mul(c.fwd, c.far), Mul(c.up, c.top - 0.3f)), Mul(c.side, (c.left + c.right) / 2));
+		s_crest = Apply(Undo(Near(gun)), p); s_crestOf = model;
+	}
+	at = Apply(Near(gun), s_crest); g[oLaserFrom] = 4;
+	return true;
+}
+static bool FindLamp(UInt8 *player, UInt8 *gun, V3 dir, V3 up, V3 &at) // where a laser sight on the gun shines from
+{
+	g[oLaserFrom] = 0;
+	if (!gun) return false;
+	if (g[vLaserGun] > 1.5f && g[vLaserGun] < 2.5f && TopLamp(gun, dir, up, at)) return true;
+	if (s_streak) { at = Apply(Near(s_streak), s_streakFrom); g[oLaserFrom] = 3; return true; }
+	if (UInt8 *sight = FindPart(gun, g[vLaserGun] > 2.5f ? "lasersight" : "laser", true, 0)) { // the middle of the device, moved along with the gun
+		Place was = World(gun);
+		if (was.s > 0.01f) { at = Apply(Near(gun), Apply(Undo(was), *(V3 *)*(UInt8 **)(sight + 0x20))); V3 d = Sub(at, Near(gun).t); if (Dot(d, d) < 10000) { g[oLaserFrom] = 2; return true; } }
+	}
+	UInt8 *process = *(UInt8 **)(player + 0x68), *muzzle = process && *(UInt32 *)(process + 0x28) == 0 ? *(UInt8 **)(process + 0x130) : nullptr;
+	if (!muzzle || !Within(gun, muzzle, 0)) muzzle = FindPart(gun, "projectilenode", false, 0);
+	if (!muzzle) return false;
+	at = Sub(Sub(Near(muzzle).t, Mul(up, 1.1f)), Mul(dir, 3)); g[oLaserFrom] = 1;
+	return true;
+}
+static bool GunLamp(UInt8 *player, UInt8 *gun, V3 dir, V3 up, V3 &at) // the same, moved by what the player set for this gun
+{
+	if (!FindLamp(player, gun, dir, up, at)) return false;
+	Axes a;
+	if ((g[vLampRight] != 0 || g[vLampUp] != 0 || g[vLampFwd] != 0) && GunAxes(gun, dir, up, a))
+		at = Add(at, Add(Add(Mul(a.side, g[vLampRight]), Mul(a.up, g[vLampUp])), Mul(a.fwd, g[vLampFwd])));
+	return true;
+}
+static void Laser(UInt8 *player, V3 rot, float dt)
+{
+	UInt8 *hand = s_root ? Find(s_root, "Bip01 R Hand", 0) : nullptr, *laser = hand ? Find(hand, "GpoLaser", 0) : nullptr;
+	UInt8 *state = *(UInt8 **)(player + 0x64), *body = state ? *(UInt8 **)(state + 0x14) : nullptr, *bodyHand = body && body != s_root ? Find(body, "Bip01 R Hand", 0) : nullptr;
+	g[oModule] = (hand && Find(hand, "GpoModule", 0) ? 1.0f : 0.0f) + (bodyHand && Find(bodyHand, "GpoModule", 0) ? 2.0f : 0.0f);
+	if (!laser) { g[oLaserState] = g[vLaser] != 0 ? -1.0f : 0.0f; g[oLaserFar] = 0; s_laserShow = 0; return; }
+	if (s_wasActive != 0) HideStreak(s_gunNode);
+	UInt8 *dot = Find(laser, "GpoDot", 0), *beam = Find(laser, "GpoBeam", 0);
+	// not while the hands are busy with something else, like reloading: then the gun isn't pointing there
+	int action = (int)g[oAction];
+	bool on = g[vLaser] != 0 && s_wasActive != 0 && g[vModel] != 0 && g[oScoped] == 0 && (action < 0 || (action >= 2 && action <= 4 && !s_handling));
+	s_laserShow += ((on ? 1.0f : 0.0f) - s_laserShow) * Ease(dt, on ? 0.06f : 0.025f);
+	if (!s_wasActive || (!on && s_laserShow < 0.05f)) { s_laserShow = 0; Hide(dot, true); Hide(beam, true); g[oLaserState] = g[oLaserFar] = 0; return; }
+	float sz = Sin(rot.z), cz = Cos(rot.z), sx = Sin(rot.x), cx = Cos(rot.x);
+	V3 fwd = { sz * cx, cz * cx, -sx }, right = { cz, -sz, 0 }, up = { right.y * fwd.z - right.z * fwd.y, right.z * fwd.x - right.x * fwd.z, right.x * fwd.y - right.y * fwd.x };
+	float tx = g[oMarkX] * RAD, ty = g[oMarkY] * RAD, range = Clamp(g[vLaserRange], 100, 20000);
+	V3 dir = Add(fwd, Add(Mul(right, tx), Mul(up, ty))); Unit(dir);
+	float far = Reach(player, s_eye, dir, range);
+	bool hit = far > 1 && far < range * 0.999f;
+	// the same spot on the screen, through the lens of the arms. Past the muzzle of the longest gun, but no further than what it hits
+	float lens = Tan2(Clamp(g[oFOV], 20, 120) * 0.5f * RAD) / 0.4727f, depth = hit ? Clamp(far, 30, 110) : 110;
+	// aiming, the game draws the arms as seen from the gun's sight point, which is a little beside the eye. The world is still seen from the eye
+	if (s_sight) s_sightOff = Near(s_sight).t;
+	V3 seenFrom = s_aim > 0.001f && Sane({ kIdentity, s_sightOff, 1 }) ? Mul(s_sightOff, s_aim) : V3{ 0, 0, 0 };
+	float beamSee = g[vTune] != 0 && g[vLaserBeamSee] < 0.5f ? 0.5f : g[vLaserBeamSee]; // it has to be seen to be lined up
+	V3 spot = Add(Mul(fwd, depth), Add(Mul(right, tx / lens * depth), Mul(up, ty / lens * depth)));
+	V3 back = Mul(spot, -1); Unit(back);
+	spot = Add(spot, seenFrom);
+	V3 lamp = Apply(Near(hand), V3{ 7.668f, -1.823f, 1.647f }); // the front of the module
+	bool lampKnown = true;
+	if (g[vLaser] > 1.5f) { V3 barrel = Sub(spot, seenFrom); Unit(barrel); lampKnown = GunLamp(player, s_gunNode, barrel, up, lamp); }
+	UInt8 *on_ = *(UInt8 **)(laser + 0x18);
+	Local(laser) = Undo(Near(on_)); // from here on in the directions of the world, around the eye
+	if (dot) {
+		// it spreads with distance, but never gets too small to see
+		float slope = Clamp(2.0f / (far > 1 ? far : 1), 0.0045f, 0.03f) * Clamp(g[vLaserSize], 0.1f, 5) * s_laserShow;
+		V3 x = right, y = { back.y*x.z - back.z*x.y, back.z*x.x - back.x*x.z, back.x*x.y - back.y*x.x }; Unit(y);
+		x = { y.y*back.z - y.z*back.y, y.z*back.x - y.x*back.z, y.x*back.y - y.y*back.x };
+		Local(dot) = { { { x.x, y.x, back.x, x.y, y.y, back.y, x.z, y.z, back.z } }, spot, slope * depth / lens };
+		Solid(dot, g[vLaserDotSee]);
+		Hide(dot, !hit || g[vLaserDotSee] <= 0.001f);
+	}
+	if (beam) { // a flat strip from the lamp to the dot, turned to face the eye
+		V3 way = Sub(spot, lamp); float length = Unit(way);
+		V3 mid = Sub(Add(lamp, Mul(way, length * 0.3f)), seenFrom), side = { way.y*mid.z - way.z*mid.y, way.z*mid.x - way.x*mid.z, way.x*mid.y - way.y*mid.x };
+		bool show = lampKnown && g[vLaserBeam] > 0 && beamSee > 0.001f && length > 5 && Unit(side) > 0.01f;
+		if (show) {
+			V3 face = { side.y*way.z - side.z*way.y, side.z*way.x - side.x*way.z, side.x*way.y - side.y*way.x };
+			// thin across, long down the middle. The size covers the whole length, so the game never thinks it is off the screen
+			float thin = 0.11f * Clamp(g[vLaserBeam], 0.1f, 5) * s_laserShow / length;
+			side = Mul(side, thin); face = Mul(face, thin);
+			Local(beam) = { { { side.x, way.x, face.x, side.y, way.y, face.y, side.z, way.z, face.z } }, lamp, length };
+		}
+		Solid(beam, beamSee);
+		Hide(beam, !show);
+	}
+	Refresh(laser);
+	g[oLaserOff] = Sqrt(Dot(seenFrom, seenFrom)); g[oLaserFar] = hit ? far : 0; g[oLaserState] = far < 0 ? -2.0f : hit ? 2.0f : 1.0f;
+}
+
+// Holding the Pip-Boy button switches the laser while the module is worn, but the game still turns its light on first, and the script can only
+// take it away again a frame later. So the light is black until the module comes off, and nobody sees it
+static UInt8 *s_lamp = nullptr;
+static float s_lampFade = 0;
+static UInt32 s_lampColour = 0;
+static void Darken(bool dark)
+{
+	if (!dark) {
+		if (s_lamp) { *(float *)(s_lamp + 0xB4) = s_lampFade; *(UInt32 *)(s_lamp + 0xA4) = s_lampColour; s_lamp = nullptr; }
+		return;
+	}
+	if (s_lamp) return;
+	UInt8 *spell = *(UInt8 **)0x11C358C; // the game's Pip-Boy light is an effect that carries a light
+	if (!spell) return;
+	UInt8 **link = (UInt8 **)(spell + 0x28);
+	for (int i = 0; link && i < 16; link = (UInt8 **)link[1], i++) {
+		UInt8 *effect = link[0], *setting = effect ? *(UInt8 **)(effect + 0x14) : nullptr, *light = setting ? *(UInt8 **)(setting + 0x60) : nullptr;
+		if (!light || light[4] != 0x1E) light = setting ? *(UInt8 **)(setting + 0x70) : nullptr; // it can be kept in either of two places
+		if (!light || light[4] != 0x1E) continue; // 0x1E: a light
+		s_lamp = light; s_lampFade = *(float *)(light + 0xB4); s_lampColour = *(UInt32 *)(light + 0xA4);
+		*(float *)(light + 0xB4) = 0; *(UInt32 *)(light + 0xA4) = s_lampColour & 0xFF000000;
+		return;
+	}
+}
+
 // ---- bullets
 typedef void *(__cdecl *Launch)(void *, void *, void *, void *, float, float, float, float, float, UInt32, UInt32, UInt32, UInt32, float, float, void *);
 static Launch g_launch = nullptr;
@@ -1043,7 +1328,7 @@ static void __fastcall RenderHook(void *main, void *, void *target, UInt32 menus
 	UInt8 *player = *(UInt8 **)kAddr_Player;
 	V3 rot = { 0, 0, 0 };
 	if (player) rot = *(V3 *)(player + 0x24); // before the recoil climbs it for the next frame
-	if (s_freq) { Frame(); HoldBeams(g[oStep]); }
+	if (s_freq) { Frame(); HoldBeams(g[oStep]); if (player) Laser(player, rot, g[oStep]); }
 	g_render(main, target, menus, skipArms);
 	UInt8 *scene = *(UInt8 **)kAddr_SceneGraph, *camera = scene ? *(UInt8 **)(scene + 0xAC) : nullptr;
 	if (s_freq && player && camera) Watch(*(V3 *)(camera + 0x8C), rot, g[oStep]);
@@ -1064,10 +1349,11 @@ static void InstallRenderHook()
 static bool s_loading = false;
 static void OnMessage(Message *msg)
 {
-	if (msg->type == kMessage_DeferredInit) { MoveFileExA("Data\\Srecoil\\log.txt", "Data\\Srecoil\\log of the last game.txt", 1); /* every run of the game gets its own log. After a crash the last one is still there */ QueryPerformanceFrequency(&s_freq); SInt64 now; QueryPerformanceCounter(&now); s_seed ^= (UInt32)now; g[vLock] = 1; for (int i = vRise; i <= vMomentum; i++) g[i] = 1; g[vViewReturn] = 0.33f; g[vBeam] = g[vKeepFlip] = 1; for (int i = vGunRise; i <= vGunSway; i++) g[i] = 1; g[vBreathRest] = 6; g[vBreathSteady] = 1; g[vBreathTired] = 1.6f; InstallHook(); InstallRenderHook(); Attach(); Publish(); }
-	else if (msg->type == kMessage_PreLoadGame) { s_loading = true; Rest(); s_breath = 1; s_winded = s_spent = s_holding = false; g[vActive] = 0; s_wasActive = 0; s_missed = 100; Forget(); for (Beam &b : s_beams) b.shot = nullptr; s_sight = s_gunNode = nullptr; s_sightReady = false; s_hold = 0; s_shot = s_shownKnown = false; }
+	if (msg->type == kMessage_DeferredInit) { MoveFileExA("Data\\Srecoil\\log.txt", "Data\\Srecoil\\log of the last game.txt", 1); /* every run of the game gets its own log. After a crash the last one is still there */ QueryPerformanceFrequency(&s_freq); SInt64 now; QueryPerformanceCounter(&now); s_seed ^= (UInt32)now; g[vLock] = 1; for (int i = vRise; i <= vMomentum; i++) g[i] = 1; g[vViewReturn] = 0.33f; g[vBeam] = g[vKeepFlip] = 1; for (int i = vGunRise; i <= vGunSway; i++) g[i] = 1; g[vBreathRest] = 6; g[vBreathSteady] = 1; g[vBreathTired] = 1.6f; g[vLaserRange] = 2100; g[vLaserDotSee] = 1; g[vLaserBeamSee] = 0.5f; g[vLaserBeam] = g[vLaserSize] = 1; InstallHook(); InstallRenderHook(); Attach(); Publish(); }
+	else if (msg->type == kMessage_PreLoadGame) { s_loading = true; g[vLaser] = g[vLaserWorn] = g[vLaserGun] = 0; s_streak = s_crestOf = s_axesOf = nullptr; Darken(false); Rest(); s_breath = 1; s_winded = s_spent = s_holding = false; g[vActive] = 0; s_wasActive = 0; s_missed = 100; Forget(); for (Beam &b : s_beams) b.shot = nullptr; s_sight = s_gunNode = nullptr; s_sightReady = false; s_hold = 0; s_shot = s_shownKnown = false; }
 	else if (msg->type == kMessage_MainGameLoop && s_freq) {
 		if (!s_attached) Attach();
+		Darken(g[vLaserWorn] != 0);
 		if (s_loading) { s_loading = false; g[oPointsUsed] = 0; } // the save brought an old one back
 		Publish(); 
 		if (!s_checked) { // wait for the main menu, or for a game that was loaded some other way. A pop-up before that would be lost
@@ -1080,7 +1366,7 @@ static void OnMessage(Message *msg)
 
 extern "C" __declspec(dllexport) bool NVSEPlugin_Query(const NVSEInterface *nvse, PluginInfo *info)
 {
-	info->infoVersion = 1; info->name = "Srecoil"; info->version = 100;
+	info->infoVersion = 1; info->name = "Srecoil"; info->version = 110;
 	return nvse->isEditor || nvse->runtimeVersion == kRuntime;
 }
 extern "C" __declspec(dllexport) bool NVSEPlugin_Load(NVSEInterface *nvse)

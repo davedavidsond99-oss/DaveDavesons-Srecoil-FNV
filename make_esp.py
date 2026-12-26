@@ -6,7 +6,7 @@
 # It comes with NO WARRANTY, to the extent permitted by law. See LICENSE.txt for the full text.
 # SPDX-License-Identifier: GPL-3.0-only
 
-# Generates Srecoil.esp: the Point Shooter perk, and a hidden one that turns the game's own wobble off
+# Generates Srecoil.esp: the Point Shooter perk, a hidden one that turns the game's own wobble off, and the Pip-Boy Laser Module with its note
 import struct,sys
 P=struct.pack
 sub=lambda t,d:t+P('<H',len(d))+d
@@ -20,6 +20,26 @@ perk=rec(b'PERK',0x800,sub(b'EDID',z('SrecoilPointShooter'))+sub(b'FULL',z('Poin
 # the same effect as the chem Steady: no gun wobble. The mod gives and takes this one by itself, and it never shows in a menu
 steady=rec(b'PERK',0x801,sub(b'EDID',z('SrecoilNoWobble'))+sub(b'FULL',z('Srecoil: no game wobble'))+sub(b'DESC',z(''))
  +sub(b'DATA',bytes([0,0,1,0,1]))+sub(b'PRKE',bytes([2,0,0]))+sub(b'DATA',bytes([0x22,1,2]))+sub(b'EPFT',b'\x01')+sub(b'EPFD',P('<f',0.0))+sub(b'PRKF',b''))
+# the Pip-Boy laser module, worn on the right hand. It sits in the third spare apparel slot, so gloves stay on
+# takes up no slot, so the game never draws it when worn: Laser.gek hangs lasermodule.nif on the hand
+GROUND='Srecoil\\lasermodule_ground.nif'
+# the note its maker left beside it, in the REPCONN headquarters
+NOTE='''Notes for the 9 o'clock meeting.
+
+Calm yourself, you're only showing off a tiny little box that would cost way too much to develop after all. Tell them it could be used for the military, Carl loves the military, I'm sure he'll be onboard for it. Just hook it up to your Pip-Boy and point it with your hand. Oh right, I didn't finish that strap for it, ah whatever, just use a piece of tape for now. Try to get Mr. Isley onboard for it too, if I can get both Carl and Isley onboard that raise is practically guaranteed.
+
+This thing uses so much power, I tried to use it with the flashlight and the damn Pip-Boy blew a fuse!
+
+I just need to finish putting the back panel on and-
+
+[The note cuts off]'''
+module=rec(b'ARMO',0x802,sub(b'EDID',z('SrecoilLaserModule'))+sub(b'OBND',P('<6h',-2,-3,-1,2,3,1))+sub(b'FULL',z('Pip-Boy Laser Module'))
+ +sub(b'BMDT',P('<IB3x',0,0))+sub(b'MOD2',z(GROUND))
+ +sub(b'ICON',z('Srecoil\\module_icon.dds'))+sub(b'MOD4',z(GROUND))
+ +sub(b'ETYP',P('<i',9))+sub(b'DATA',P('<iif',2500,100,1.0))+sub(b'DNAM',P('<hHf4x',0,0,0.0)))
+note=rec(b'NOTE',0x803,sub(b'EDID',z('SrecoilLaserNote'))+sub(b'OBND',P('<6h',-8,-7,-1,8,8,1))+sub(b'FULL',z('Torn Presentation Notes'))
+ +sub(b'MODL',z('Srecoil\\note.nif'))+sub(b'DATA',b'\x01')+sub(b'TNAM',z(NOTE.replace('\n','\r\n'))))
+placed=rec(b'GLOB',0x804,sub(b'EDID',z('SrecoilModulePlaced'))+sub(b'FNAM',b'f')+sub(b'FLTV',P('<f',0.0))) # 1 once both are in the world of this save
 # the values the scripts and the plugin share, with what the plugin starts with
 GLOB=[
 	(0,'vActive',0.0),
@@ -132,7 +152,23 @@ GLOB=[
 	(122,'vBoxUp',0.0),
 	(123,'vListRaise',0.0),
 	(124,'vListRight',0.0),
+	(125,'vLaser',0.0),
+	(126,'vLaserRange',2100.0),
+	(127,'vLaserBeam',1.0),
+	(128,'vLaserSize',1.0),
+	(129,'oLaserFar',0.0),
+	(130,'oLaserState',0.0),
+	(131,'oLaserOff',0.0),
+	(132,'vLaserWorn',0.0),
+	(133,'vLaserDotSee',1.0),
+	(134,'vLaserBeamSee',0.5),
+	(135,'oLaserFrom',0.0),
+	(136,'vLaserGun',0.0),
+	(137,'vLampRight',0.0),
+	(138,'vLampUp',0.0),
+	(139,'vLampFwd',0.0),
+	(140,'oModule',0.0),
 ]
 globs=[rec(b'GLOB',0x900+n,sub(b'EDID',z('Srecoil_'+name))+sub(b'FNAM',b'f')+sub(b'FLTV',P('<f',v))) for n,name,v in GLOB]
-hd=sub(b'HEDR',P('<fII',1.34,4+len(globs),0xA00))+sub(b'CNAM',z('Davesons Srecoil'))+sub(b'SNAM',z('Davesons Srecoil: the Point Shooter perk'))+sub(b'MAST',z('FalloutNV.esm'))+sub(b'DATA',bytes(8))
-open(sys.argv[1] if len(sys.argv)>1 else 'Srecoil.esp','wb').write(b'TES4'+P('<IIIIHH',len(hd),0,0,0,15,0)+hd+grp(b'GLOB',globs)+grp(b'PERK',[perk,steady]))
+hd=sub(b'HEDR',P('<fII',1.34,9+len(globs),0xA00))+sub(b'CNAM',z('Davesons Srecoil'))+sub(b'SNAM',z('Davesons Srecoil: the Point Shooter perk and the Pip-Boy Laser Module'))+sub(b'MAST',z('FalloutNV.esm'))+sub(b'DATA',bytes(8))
+open(sys.argv[1] if len(sys.argv)>1 else 'Srecoil.esp','wb').write(b'TES4'+P('<IIIIHH',len(hd),0,0,0,15,0)+hd+grp(b'GLOB',[placed]+globs)+grp(b'ARMO',[module])+grp(b'NOTE',[note])+grp(b'PERK',[perk,steady]))
